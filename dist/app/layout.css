@@ -1,0 +1,7 @@
+/*!*****************************!*\
+  !*** css ./app/globals.css ***!
+  \*****************************/
+export default "45932d4aba2f"
+if (module.hot) { module.hot.accept() }
+
+head{--webpack-blog-clone-app\/layout:&\(app-pages-browser\)\/\.\/app\/globals\.css;}

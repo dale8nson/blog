@@ -1,0 +1,11 @@
+{
+  "name": "image_optimiser",
+  "version": "0.1.0",
+  "files": [
+    "IO_bg.wasm",
+    "IO.js",
+    "IO.d.ts"
+  ],
+  "main": "IO.js",
+  "types": "IO.d.ts"
+}

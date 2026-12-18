@@ -32,33 +32,12 @@ var readyPromise = new Promise((resolve, reject) => {
 // setting the ENVIRONMENT setting at compile time (see settings.js).
 
 var ENVIRONMENT_IS_WEB = false;
-// node+pthreads always supports workers; detect which we are at runtime
-var ENVIRONMENT_IS_WORKER = typeof WorkerGlobalScope != 'undefined';
+var ENVIRONMENT_IS_WORKER = false;
 var ENVIRONMENT_IS_NODE = true;
 var ENVIRONMENT_IS_SHELL = false;
 
-// Three configurations we can be running in:
-// 1) We could be the application main() thread running in the main JS UI thread. (ENVIRONMENT_IS_WORKER == false and ENVIRONMENT_IS_PTHREAD == false)
-// 2) We could be the application main() thread proxied to worker. (with Emscripten -sPROXY_TO_WORKER) (ENVIRONMENT_IS_WORKER == true, ENVIRONMENT_IS_PTHREAD == false)
-// 3) We could be an application pthread running in a worker. (ENVIRONMENT_IS_WORKER == true and ENVIRONMENT_IS_PTHREAD == true)
-
-// The way we signal to a worker that it is hosting a pthread is to construct
-// it with a specific name.
-var ENVIRONMENT_IS_PTHREAD = ENVIRONMENT_IS_WORKER && self.name?.startsWith('em-pthread');
-
-if (ENVIRONMENT_IS_PTHREAD) {
-  assert(!globalThis.moduleLoaded, 'module should only be loaded once on each pthread worker');
-  globalThis.moduleLoaded = true;
-}
-
 if (ENVIRONMENT_IS_NODE) {
 
-  var worker_threads = require('worker_threads');
-  global.Worker = worker_threads.Worker;
-  ENVIRONMENT_IS_WORKER = !worker_threads.isMainThread;
-  // Under node we set `workerData` to `em-pthread` to signal that the worker
-  // is hosting a pthread.
-  ENVIRONMENT_IS_PTHREAD = ENVIRONMENT_IS_WORKER && worker_threads['workerData'] == 'em-pthread'
 }
 
 // --pre-jses are emitted after the Module integration code, so that they can
@@ -97,9 +76,9 @@ if (ENVIRONMENT_IS_NODE) {
   var nodeVersion = process.versions.node;
   var numericVersion = nodeVersion.split('.').slice(0, 3);
   numericVersion = (numericVersion[0] * 10000) + (numericVersion[1] * 100) + (numericVersion[2].split('-')[0] * 1);
-  var minVersion = 160400;
-  if (numericVersion < 160400) {
-    throw new Error('This emscripten-generated code requires node v16.04.4.0 (detected v' + nodeVersion + ')');
+  var minVersion = 160000;
+  if (numericVersion < 160000) {
+    throw new Error('This emscripten-generated code requires node v16.0.0 (detected v' + nodeVersion + ')');
   }
 
   // These modules will usually be used on Node.js. Load them eagerly to avoid
@@ -149,75 +128,12 @@ if (ENVIRONMENT_IS_SHELL) {
 // Note that this includes Node.js workers when relevant (pthreads is enabled).
 // Node.js workers are detected as a combination of ENVIRONMENT_IS_WORKER and
 // ENVIRONMENT_IS_NODE.
-if (ENVIRONMENT_IS_WEB || ENVIRONMENT_IS_WORKER) {
-  if (ENVIRONMENT_IS_WORKER) { // Check worker, not web, since window could be polyfilled
-    scriptDirectory = self.location.href;
-  } else if (typeof document != 'undefined' && document.currentScript) { // web
-    scriptDirectory = document.currentScript.src;
-  }
-  // When MODULARIZE, this JS may be executed later, after document.currentScript
-  // is gone, so we saved it, and we use it here instead of any other info.
-  if (_scriptName) {
-    scriptDirectory = _scriptName;
-  }
-  // blob urls look like blob:http://site.com/etc/etc and we cannot infer anything from them.
-  // otherwise, slice off the final part of the url to find the script directory.
-  // if scriptDirectory does not contain a slash, lastIndexOf will return -1,
-  // and scriptDirectory will correctly be replaced with an empty string.
-  // If scriptDirectory contains a query (starting with ?) or a fragment (starting with #),
-  // they are removed because they could contain a slash.
-  if (scriptDirectory.startsWith('blob:')) {
-    scriptDirectory = '';
-  } else {
-    scriptDirectory = scriptDirectory.slice(0, scriptDirectory.replace(/[?#].*/, '').lastIndexOf('/')+1);
-  }
-
-  if (!(typeof window == 'object' || typeof WorkerGlobalScope != 'undefined')) throw new Error('not compiled for this environment (did you build to HTML and try to run it not on the web, or set ENVIRONMENT to something - like node - and run it someplace else - like on the web?)');
-
-  // Differentiate the Web Worker from the Node Worker case, as reading must
-  // be done differently.
-  if (!ENVIRONMENT_IS_NODE)
-  {
-// include: web_or_worker_shell_read.js
-if (ENVIRONMENT_IS_WORKER) {
-    readBinary = (url) => {
-      var xhr = new XMLHttpRequest();
-      xhr.open('GET', url, false);
-      xhr.responseType = 'arraybuffer';
-      xhr.send(null);
-      return new Uint8Array(/** @type{!ArrayBuffer} */(xhr.response));
-    };
-  }
-
-  readAsync = async (url) => {
-    assert(!isFileURI(url), "readAsync does not work with file:// URLs");
-    var response = await fetch(url, { credentials: 'same-origin' });
-    if (response.ok) {
-      return response.arrayBuffer();
-    }
-    throw new Error(response.status + ' : ' + response.url);
-  };
-// end include: web_or_worker_shell_read.js
-  }
-} else
 {
   throw new Error('environment detection error');
 }
 
-// Set up the out() and err() hooks, which are how we can print to stdout or
-// stderr, respectively.
-// Normally just binding console.log/console.error here works fine, but
-// under node (with workers) we see missing/out-of-order messages so route
-// directly to stdout and stderr.
-// See https://github.com/emscripten-core/emscripten/issues/14804
-var defaultPrint = console.log.bind(console);
-var defaultPrintErr = console.error.bind(console);
-if (ENVIRONMENT_IS_NODE) {
-  defaultPrint = (...args) => fs.writeSync(1, args.join(' ') + '\n');
-  defaultPrintErr = (...args) => fs.writeSync(2, args.join(' ') + '\n');
-}
-var out = Module['print'] || defaultPrint;
-var err = Module['printErr'] || defaultPrintErr;
+var out = Module['print'] || console.log.bind(console);
+var err = Module['printErr'] || console.error.bind(console);
 
 // Merge back in the overrides
 Object.assign(Module, moduleOverrides);
@@ -258,10 +174,9 @@ var ICASEFS = 'ICASEFS is no longer included by default; build with -licasefs.js
 var JSFILEFS = 'JSFILEFS is no longer included by default; build with -ljsfilefs.js';
 var OPFS = 'OPFS is no longer included by default; build with -lopfs.js';
 
-assert(
-  ENVIRONMENT_IS_WEB || ENVIRONMENT_IS_WORKER || ENVIRONMENT_IS_NODE, 'Pthreads do not work in this environment yet (need Web Workers, or an alternative to them)');
-
 assert(!ENVIRONMENT_IS_WEB, 'web environment detected but not enabled at build time.  Add `web` to `-sENVIRONMENT` to enable.');
+
+assert(!ENVIRONMENT_IS_WORKER, 'worker environment detected but not enabled at build time.  Add `worker` to `-sENVIRONMENT` to enable.');
 
 assert(!ENVIRONMENT_IS_SHELL, 'shell environment detected but not enabled at build time.  Add `shell` to `-sENVIRONMENT` to enable.');
 
@@ -287,9 +202,6 @@ if (typeof WebAssembly != 'object') {
 // Wasm globals
 
 var wasmMemory;
-
-// For sending to workers.
-var wasmModule;
 
 //========================================
 // Runtime essentials
@@ -511,9 +423,6 @@ function missingLibrarySymbol(sym) {
 }
 
 function unexportedRuntimeSymbol(sym) {
-  if (ENVIRONMENT_IS_PTHREAD) {
-    return;
-  }
   if (!Object.getOwnPropertyDescriptor(Module, sym)) {
     Object.defineProperty(Module, sym, {
       configurable: true,
@@ -557,11 +466,6 @@ function prettyPrint(arg) {
 
 // Used by XXXXX_DEBUG settings to output debug messages.
 function dbg(...args) {
-  // Avoid using the console for debugging in multi-threaded node applications
-  // See https://github.com/emscripten-core/emscripten/issues/14804
-  if (ENVIRONMENT_IS_NODE && fs) {
-    fs.writeSync(2, args.join(' ') + '\n');
-  } else
   // TODO(sbc): Make this configurable somehow.  Its not always convenient for
   // logging to show up as warnings.
   console.warn(...args);
@@ -569,161 +473,6 @@ function dbg(...args) {
 // end include: runtime_debug.js
 // include: memoryprofiler.js
 // end include: memoryprofiler.js
-// include: runtime_pthread.js
-// Pthread Web Worker handling code.
-// This code runs only on pthread web workers and handles pthread setup
-// and communication with the main thread via postMessage.
-
-// Unique ID of the current pthread worker (zero on non-pthread-workers
-// including the main thread).
-var workerID = 0;
-
-if (ENVIRONMENT_IS_PTHREAD) {
-  var wasmModuleReceived;
-
-  // Node.js support
-  if (ENVIRONMENT_IS_NODE) {
-    // Create as web-worker-like an environment as we can.
-
-    var parentPort = worker_threads['parentPort'];
-    parentPort.on('message', (msg) => onmessage({ data: msg }));
-
-    Object.assign(globalThis, {
-      self: global,
-      postMessage: (msg) => parentPort.postMessage(msg),
-    });
-  }
-
-  // Thread-local guard variable for one-time init of the JS state
-  var initializedJS = false;
-
-  function threadPrintErr(...args) {
-    var text = args.join(' ');
-    // See https://github.com/emscripten-core/emscripten/issues/14804
-    if (ENVIRONMENT_IS_NODE) {
-      fs.writeSync(2, text + '\n');
-      return;
-    }
-    console.error(text);
-  }
-
-  if (!Module['printErr'])
-    err = threadPrintErr;
-  dbg = threadPrintErr;
-  function threadAlert(...args) {
-    var text = args.join(' ');
-    postMessage({cmd: 'alert', text, threadId: _pthread_self()});
-  }
-  self.alert = threadAlert;
-
-  // Turn unhandled rejected promises into errors so that the main thread will be
-  // notified about them.
-  self.onunhandledrejection = (e) => { throw e.reason || e; };
-
-  function handleMessage(e) {
-    try {
-      var msgData = e['data'];
-      //dbg('msgData: ' + Object.keys(msgData));
-      var cmd = msgData.cmd;
-      if (cmd === 'load') { // Preload command that is called once per worker to parse and load the Emscripten code.
-        workerID = msgData.workerID;
-
-        // Until we initialize the runtime, queue up any further incoming messages.
-        let messageQueue = [];
-        self.onmessage = (e) => messageQueue.push(e);
-
-        // And add a callback for when the runtime is initialized.
-        self.startWorker = (instance) => {
-          // Notify the main thread that this thread has loaded.
-          postMessage({ cmd: 'loaded' });
-          // Process any messages that were queued before the thread was ready.
-          for (let msg of messageQueue) {
-            handleMessage(msg);
-          }
-          // Restore the real message handler.
-          self.onmessage = handleMessage;
-        };
-
-        // Use `const` here to ensure that the variable is scoped only to
-        // that iteration, allowing safe reference from a closure.
-        for (const handler of msgData.handlers) {
-          // The the main module has a handler for a certain even, but no
-          // handler exists on the pthread worker, then proxy that handler
-          // back to the main thread.
-          if (!Module[handler] || Module[handler].proxy) {
-            dbg(`worker: installer proxying handler: ${handler}`);
-            Module[handler] = (...args) => {
-              dbg(`worker: calling handler on main thread: ${handler}`);
-              postMessage({ cmd: 'callHandler', handler, args: args });
-            }
-            // Rebind the out / err handlers if needed
-            if (handler == 'print') out = Module[handler];
-            if (handler == 'printErr') err = Module[handler];
-          }
-          else dbg(`worker: using thread-local handler: ${handler}`);
-        }
-
-        wasmMemory = msgData.wasmMemory;
-        updateMemoryViews();
-
-        wasmModuleReceived(msgData.wasmModule);
-      } else if (cmd === 'run') {
-        assert(msgData.pthread_ptr);
-        // Call inside JS module to set up the stack frame for this pthread in JS module scope.
-        // This needs to be the first thing that we do, as we cannot call to any C/C++ functions
-        // until the thread stack is initialized.
-        establishStackSpace(msgData.pthread_ptr);
-
-        // Pass the thread address to wasm to store it for fast access.
-        __emscripten_thread_init(msgData.pthread_ptr, /*is_main=*/0, /*is_runtime=*/0, /*can_block=*/1, 0, 0);
-
-        PThread.receiveObjectTransfer(msgData);
-        PThread.threadInitTLS();
-
-        // Await mailbox notifications with `Atomics.waitAsync` so we can start
-        // using the fast `Atomics.notify` notification path.
-        __emscripten_thread_mailbox_await(msgData.pthread_ptr);
-
-        if (!initializedJS) {
-          initializedJS = true;
-        }
-
-        try {
-          invokeEntryPoint(msgData.start_routine, msgData.arg);
-        } catch(ex) {
-          if (ex != 'unwind') {
-            // The pthread "crashed".  Do not call `_emscripten_thread_exit` (which
-            // would make this thread joinable).  Instead, re-throw the exception
-            // and let the top level handler propagate it back to the main thread.
-            throw ex;
-          }
-          dbg(`worker: Pthread 0x${_pthread_self().toString(16)} completed its main entry point with an 'unwind', keeping the worker alive for asynchronous operation.`);
-        }
-      } else if (msgData.target === 'setimmediate') {
-        // no-op
-      } else if (cmd === 'checkMailbox') {
-        if (initializedJS) {
-          checkMailbox();
-        }
-      } else if (cmd) {
-        // The received message looks like something that should be handled by this message
-        // handler, (since there is a cmd field present), but is not one of the
-        // recognized commands:
-        err(`worker: received unknown command ${cmd}`);
-        err(msgData);
-      }
-    } catch(ex) {
-      err(`worker: onmessage() captured an uncaught exception: ${ex}`);
-      if (ex?.stack) err(ex.stack);
-      __emscripten_thread_crashed();
-      throw ex;
-    }
-  };
-
-  self.onmessage = handleMessage;
-
-} // ENVIRONMENT_IS_PTHREAD
-// end include: runtime_pthread.js
 
 
 function updateMemoryViews() {
@@ -746,33 +495,9 @@ assert(!Module['STACK_SIZE'], 'STACK_SIZE can no longer be set at runtime.  Use 
 assert(typeof Int32Array != 'undefined' && typeof Float64Array !== 'undefined' && Int32Array.prototype.subarray != undefined && Int32Array.prototype.set != undefined,
        'JS engine does not provide full typed array support');
 
-// In non-standalone/normal mode, we create the memory here.
-// include: runtime_init_memory.js
-// Create the wasm memory. (Note: this only applies if IMPORTED_MEMORY is defined)
-
-// check for full engine support (use string 'subarray' to avoid closure compiler confusion)
-
-if (!ENVIRONMENT_IS_PTHREAD) {
-
-  if (Module['wasmMemory']) {
-    wasmMemory = Module['wasmMemory'];
-  } else
-  {
-    var INITIAL_MEMORY = Module['INITIAL_MEMORY'] || 1073741824;legacyModuleProp('INITIAL_MEMORY', 'INITIAL_MEMORY');
-
-    assert(INITIAL_MEMORY >= 67108864, 'INITIAL_MEMORY should be larger than STACK_SIZE, was ' + INITIAL_MEMORY + '! (STACK_SIZE=' + 67108864 + ')');
-    /** @suppress {checkTypes} */
-    wasmMemory = new WebAssembly.Memory({
-      'initial': INITIAL_MEMORY / 65536,
-      'maximum': INITIAL_MEMORY / 65536,
-      'shared': true,
-    });
-  }
-
-  updateMemoryViews();
-}
-
-// end include: runtime_init_memory.js
+// If memory is defined in wasm, the user can't provide it, or set INITIAL_MEMORY
+assert(!Module['wasmMemory'], 'Use of `wasmMemory` detected.  Use -sIMPORTED_MEMORY to define wasmMemory externally');
+assert(!Module['INITIAL_MEMORY'], 'Detected runtime INITIAL_MEMORY setting.  Use -sIMPORTED_MEMORY to define wasmMemory dynamically');
 
 var __ATPRERUN__  = []; // functions called before the runtime is initialized
 var __ATINIT__    = []; // functions called during startup
@@ -781,7 +506,6 @@ var __ATEXIT__    = []; // functions called during shutdown
 var __ATPOSTRUN__ = []; // functions called after the main() is called
 
 function preRun() {
-  assert(!ENVIRONMENT_IS_PTHREAD); // PThreads reuse the runtime from the main thread.
   if (Module['preRun']) {
     if (typeof Module['preRun'] == 'function') Module['preRun'] = [Module['preRun']];
     while (Module['preRun'].length) {
@@ -795,8 +519,6 @@ function initRuntime() {
   dbg('initRuntime');
   assert(!runtimeInitialized);
   runtimeInitialized = true;
-
-  if (ENVIRONMENT_IS_PTHREAD) return startWorker(Module);
 
   checkStackCookie();
 
@@ -817,7 +539,6 @@ function preMain() {
 
 function postRun() {
   checkStackCookie();
-  if (ENVIRONMENT_IS_PTHREAD) return; // PThreads reuse the runtime from the main thread.
 
   if (Module['postRun']) {
     if (typeof Module['postRun'] == 'function') Module['postRun'] = [Module['postRun']];
@@ -1050,7 +771,6 @@ async function instantiateAsync(binary, binaryFile, imports) {
 }
 
 function getWasmImports() {
-  assignWasmImports();
   // prepare imports
   return {
     'env': wasmImports,
@@ -1070,7 +790,10 @@ async function createWasm() {
 
     
 
-    registerTLSInit(wasmExports['_emscripten_tls_init']);
+    wasmMemory = wasmExports['memory'];
+    
+    assert(wasmMemory, 'memory not found in wasm exports');
+    updateMemoryViews();
 
     wasmTable = wasmExports['__indirect_function_table'];
     
@@ -1078,8 +801,6 @@ async function createWasm() {
 
     addOnInit(wasmExports['__wasm_call_ctors']);
 
-    // We now have the Wasm module loaded up, keep a reference to the compiled module so we can post it to the workers.
-    wasmModule = module;
     removeRunDependency('wasm-instantiate');
     return wasmExports;
   }
@@ -1096,7 +817,9 @@ async function createWasm() {
     // receiveInstance() will swap in the exports (to Module.asm) so they can be called
     assert(Module === trueModule, 'the Module object should not be replaced during async compilation - perhaps the order of HTML elements is wrong?');
     trueModule = null;
-    return receiveInstance(result['instance'], result['module']);
+    // TODO: Due to Closure regression https://github.com/google/closure-compiler/issues/3193, the above line no longer optimizes out down to the following line.
+    // When the regression is fixed, can restore the above PTHREADS-enabled path.
+    return receiveInstance(result['instance']);
   }
 
   var info = getWasmImports();
@@ -1115,17 +838,6 @@ async function createWasm() {
         // If instantiation fails, reject the module ready promise.
         readyPromiseReject(e);
     }
-  }
-
-  if (ENVIRONMENT_IS_PTHREAD) {
-    return new Promise((resolve) => {
-      wasmModuleReceived = (module) => {
-        // Instantiate from the module posted from the main thread.
-        // We can just use sync instantiation in the worker.
-        var instance = new WebAssembly.Instance(module, getWasmImports());
-        resolve(receiveInstance(instance, module));
-      };
-    });
   }
 
   wasmBinaryFile ??= findWasmBinary();
@@ -1154,447 +866,11 @@ async function createWasm() {
       }
     }
 
-  
-  var terminateWorker = (worker) => {
-      worker.terminate();
-      // terminate() can be asynchronous, so in theory the worker can continue
-      // to run for some amount of time after termination.  However from our POV
-      // the worker now dead and we don't want to hear from it again, so we stub
-      // out its message handler here.  This avoids having to check in each of
-      // the onmessage handlers if the message was coming from valid worker.
-      worker.onmessage = (e) => {
-        var cmd = e['data'].cmd;
-        err(`received "${cmd}" command from terminated worker: ${worker.workerID}`);
-      };
-    };
-  
-  var cleanupThread = (pthread_ptr) => {
-      assert(!ENVIRONMENT_IS_PTHREAD, 'Internal Error! cleanupThread() can only ever be called from main application thread!');
-      assert(pthread_ptr, 'Internal Error! Null pthread_ptr in cleanupThread!');
-      var worker = PThread.pthreads[pthread_ptr];
-      assert(worker);
-      PThread.returnWorkerToPool(worker);
-    };
-  
-  var spawnThread = (threadParams) => {
-      assert(!ENVIRONMENT_IS_PTHREAD, 'Internal Error! spawnThread() can only ever be called from main application thread!');
-      assert(threadParams.pthread_ptr, 'Internal error, no pthread ptr!');
-  
-      var worker = PThread.getNewWorker();
-      if (!worker) {
-        // No available workers in the PThread pool.
-        return 6;
-      }
-      assert(!worker.pthread_ptr, 'Internal error!');
-  
-      PThread.runningWorkers.push(worker);
-  
-      // Add to pthreads map
-      PThread.pthreads[threadParams.pthread_ptr] = worker;
-  
-      worker.pthread_ptr = threadParams.pthread_ptr;
-      var msg = {
-          cmd: 'run',
-          start_routine: threadParams.startRoutine,
-          arg: threadParams.arg,
-          pthread_ptr: threadParams.pthread_ptr,
-      };
-      if (ENVIRONMENT_IS_NODE) {
-        // Mark worker as weakly referenced once we start executing a pthread,
-        // so that its existence does not prevent Node.js from exiting.  This
-        // has no effect if the worker is already weakly referenced (e.g. if
-        // this worker was previously idle/unused).
-        worker.unref();
-      }
-      // Ask the worker to start executing its pthread entry point function.
-      worker.postMessage(msg, threadParams.transferList);
-      return 0;
-    };
-  
-  
-  
-  var runtimeKeepaliveCounter = 0;
-  var keepRuntimeAlive = () => noExitRuntime || runtimeKeepaliveCounter > 0;
-  
-  var stackSave = () => _emscripten_stack_get_current();
-  
-  var stackRestore = (val) => __emscripten_stack_restore(val);
-  
-  var stackAlloc = (sz) => __emscripten_stack_alloc(sz);
-  
-  
-  var INT53_MAX = 9007199254740992;
-  
-  var INT53_MIN = -9007199254740992;
-  var bigintToI53Checked = (num) => (num < INT53_MIN || num > INT53_MAX) ? NaN : Number(num);
-  
-  /** @type{function(number, (number|boolean), ...number)} */
-  var proxyToMainThread = (funcIndex, emAsmAddr, sync, ...callArgs) => {
-      // EM_ASM proxying is done by passing a pointer to the address of the EM_ASM
-      // content as `emAsmAddr`.  JS library proxying is done by passing an index
-      // into `proxiedJSCallArgs` as `funcIndex`. If `emAsmAddr` is non-zero then
-      // `funcIndex` will be ignored.
-      // Additional arguments are passed after the first three are the actual
-      // function arguments.
-      // The serialization buffer contains the number of call params, and then
-      // all the args here.
-      // We also pass 'sync' to C separately, since C needs to look at it.
-      // Allocate a buffer, which will be copied by the C code.
-      //
-      // First passed parameter specifies the number of arguments to the function.
-      // When BigInt support is enabled, we must handle types in a more complex
-      // way, detecting at runtime if a value is a BigInt or not (as we have no
-      // type info here). To do that, add a "prefix" before each value that
-      // indicates if it is a BigInt, which effectively doubles the number of
-      // values we serialize for proxying. TODO: pack this?
-      var serializedNumCallArgs = callArgs.length * 2;
-      var sp = stackSave();
-      var args = stackAlloc(serializedNumCallArgs * 8);
-      var b = ((args)>>3);
-      for (var i = 0; i < callArgs.length; i++) {
-        var arg = callArgs[i];
-        if (typeof arg == 'bigint') {
-          // The prefix is non-zero to indicate a bigint.
-          HEAP64[b + 2*i] = 1n;
-          HEAP64[b + 2*i + 1] = arg;
-        } else {
-          // The prefix is zero to indicate a JS Number.
-          HEAP64[b + 2*i] = 0n;
-          HEAPF64[b + 2*i + 1] = arg;
-        }
-      }
-      var rtn = __emscripten_run_on_main_thread_js(funcIndex, emAsmAddr, serializedNumCallArgs, args, sync);
-      stackRestore(sp);
-      return rtn;
-    };
-  var _proc_exit = 
-  function(code) {
-  if (ENVIRONMENT_IS_PTHREAD)
-    return proxyToMainThread(0, 0, 1, code);
-  
-    if (runtimeDebug) err("[library call:_proc_exit: " + Array.prototype.slice.call(arguments).map(prettyPrint) + "]");
-    var ret = (() => { 
-      dbg(`proc_exit: ${code}`);
-      EXITSTATUS = code;
-      if (!keepRuntimeAlive()) {
-        PThread.terminateAllThreads();
-        Module['onExit']?.(code);
-        ABORT = true;
-      }
-      quit_(code, new ExitStatus(code));
-     })();
-    if (runtimeDebug) err("  [     return:" + prettyPrint(ret));
-    return ret;
-  
-  }
-  ;
-  
-  
-  
-  var handleException = (e) => {
-      // Certain exception types we do not treat as errors since they are used for
-      // internal control flow.
-      // 1. ExitStatus, which is thrown by exit()
-      // 2. "unwind", which is thrown by emscripten_unwind_to_js_event_loop() and others
-      //    that wish to return to JS event loop.
-      if (e instanceof ExitStatus || e == 'unwind') {
-        dbg(`handleException: unwinding: EXITSTATUS=${EXITSTATUS}`);
-        return EXITSTATUS;
-      }
-      checkStackCookie();
-      if (e instanceof WebAssembly.RuntimeError) {
-        if (_emscripten_stack_get_current() <= 0) {
-          err('Stack overflow detected.  You can try increasing -sSTACK_SIZE (currently set to 67108864)');
-        }
-      }
-      quit_(1, e);
-    };
-  
-  
-  
-  function exitOnMainThread(returnCode) {
-  if (ENVIRONMENT_IS_PTHREAD)
-    return proxyToMainThread(1, 0, 0, returnCode);
-  
-      _exit(returnCode);
-    
-  }
-  
-  
-  /** @suppress {duplicate } */
-  /** @param {boolean|number=} implicit */
-  var exitJS = (status, implicit) => {
-      EXITSTATUS = status;
-  
-      checkUnflushedContent();
-  
-      if (ENVIRONMENT_IS_PTHREAD) {
-        // implicit exit can never happen on a pthread
-        assert(!implicit);
-        // When running in a pthread we propagate the exit back to the main thread
-        // where it can decide if the whole process should be shut down or not.
-        // The pthread may have decided not to exit its own runtime, for example
-        // because it runs a main loop, but that doesn't affect the main thread.
-        exitOnMainThread(status);
-        throw 'unwind';
-      }
-  
-      // if exit() was called explicitly, warn the user if the runtime isn't actually being shut down
-      if (keepRuntimeAlive() && !implicit) {
-        var msg = `program exited (with status: ${status}), but keepRuntimeAlive() is set (counter=${runtimeKeepaliveCounter}) due to an async operation, so halting execution but not exiting the runtime or preventing further async execution (you can use emscripten_force_exit, if you want to force a true shutdown)`;
-        readyPromiseReject(msg);
-        err(msg);
-      }
-  
-      _proc_exit(status);
-    };
-  var _exit = exitJS;
-  
-  var ptrToString = (ptr) => {
-      assert(typeof ptr === 'number');
-      // With CAN_ADDRESS_2GB or MEMORY64, pointers are already unsigned.
-      ptr >>>= 0;
-      return '0x' + ptr.toString(16).padStart(8, '0');
-    };
-  
-  
-  var PThread = {
-  unusedWorkers:[],
-  runningWorkers:[],
-  tlsInitFunctions:[],
-  pthreads:{
-  },
-  nextWorkerID:1,
-  debugInit() {
-        function pthreadLogPrefix() {
-          var t = 0;
-          if (runtimeInitialized && typeof _pthread_self != 'undefined'
-          ) {
-            t = _pthread_self();
-          }
-          return `w:${workerID},t:${ptrToString(t)}: `;
-        }
-  
-        // Prefix all err()/dbg() messages with the calling thread ID.
-        var origDbg = dbg;
-        dbg = (...args) => origDbg(pthreadLogPrefix() + args.join(' '));
-      },
-  init() {
-        PThread.debugInit();
-        if ((!(ENVIRONMENT_IS_PTHREAD))) {
-          PThread.initMainThread();
-        }
-      },
-  initMainThread() {
-        // MINIMAL_RUNTIME takes care of calling loadWasmModuleToAllWorkers
-        // in postamble_minimal.js
-        addOnPreRun(() => {
-          addRunDependency('loading-workers')
-          PThread.loadWasmModuleToAllWorkers(() => removeRunDependency('loading-workers'));
-        });
-      },
-  terminateAllThreads:() => {
-        assert(!ENVIRONMENT_IS_PTHREAD, 'Internal Error! terminateAllThreads() can only ever be called from main application thread!');
-        // Attempt to kill all workers.  Sadly (at least on the web) there is no
-        // way to terminate a worker synchronously, or to be notified when a
-        // worker in actually terminated.  This means there is some risk that
-        // pthreads will continue to be executing after `worker.terminate` has
-        // returned.  For this reason, we don't call `returnWorkerToPool` here or
-        // free the underlying pthread data structures.
-        for (var worker of PThread.runningWorkers) {
-          terminateWorker(worker);
-        }
-        for (var worker of PThread.unusedWorkers) {
-          terminateWorker(worker);
-        }
-        PThread.unusedWorkers = [];
-        PThread.runningWorkers = [];
-        PThread.pthreads = {};
-      },
-  returnWorkerToPool:(worker) => {
-        // We don't want to run main thread queued calls here, since we are doing
-        // some operations that leave the worker queue in an invalid state until
-        // we are completely done (it would be bad if free() ends up calling a
-        // queued pthread_create which looks at the global data structures we are
-        // modifying). To achieve that, defer the free() til the very end, when
-        // we are all done.
-        var pthread_ptr = worker.pthread_ptr;
-        delete PThread.pthreads[pthread_ptr];
-        // Note: worker is intentionally not terminated so the pool can
-        // dynamically grow.
-        PThread.unusedWorkers.push(worker);
-        PThread.runningWorkers.splice(PThread.runningWorkers.indexOf(worker), 1);
-        // Not a running Worker anymore
-        // Detach the worker from the pthread object, and return it to the
-        // worker pool as an unused worker.
-        worker.pthread_ptr = 0;
-  
-        // Finally, free the underlying (and now-unused) pthread structure in
-        // linear memory.
-        __emscripten_thread_free_data(pthread_ptr);
-      },
-  receiveObjectTransfer(data) {
-      },
-  threadInitTLS() {
-        // Call thread init functions (these are the _emscripten_tls_init for each
-        // module loaded.
-        PThread.tlsInitFunctions.forEach((f) => f());
-      },
-  loadWasmModuleToWorker:(worker) => new Promise((onFinishedLoading) => {
-        worker.onmessage = (e) => {
-          var d = e['data'];
-          var cmd = d.cmd;
-  
-          // If this message is intended to a recipient that is not the main
-          // thread, forward it to the target thread.
-          if (d.targetThread && d.targetThread != _pthread_self()) {
-            var targetWorker = PThread.pthreads[d.targetThread];
-            if (targetWorker) {
-              targetWorker.postMessage(d, d.transferList);
-            } else {
-              err(`Internal error! Worker sent a message "${cmd}" to target pthread ${d.targetThread}, but that thread no longer exists!`);
-            }
-            return;
-          }
-  
-          if (cmd === 'checkMailbox') {
-            checkMailbox();
-          } else if (cmd === 'spawnThread') {
-            spawnThread(d);
-          } else if (cmd === 'cleanupThread') {
-            cleanupThread(d.thread);
-          } else if (cmd === 'loaded') {
-            worker.loaded = true;
-            onFinishedLoading(worker);
-          } else if (cmd === 'alert') {
-            alert(`Thread ${d.threadId}: ${d.text}`);
-          } else if (d.target === 'setimmediate') {
-            // Worker wants to postMessage() to itself to implement setImmediate()
-            // emulation.
-            worker.postMessage(d);
-          } else if (cmd === 'callHandler') {
-            Module[d.handler](...d.args);
-          } else if (cmd) {
-            // The received message looks like something that should be handled by this message
-            // handler, (since there is a e.data.cmd field present), but is not one of the
-            // recognized commands:
-            err(`worker sent an unknown command ${cmd}`);
-          }
-        };
-  
-        worker.onerror = (e) => {
-          var message = 'worker sent an error!';
-          if (worker.pthread_ptr) {
-            message = `Pthread ${ptrToString(worker.pthread_ptr)} sent an error!`;
-          }
-          err(`${message} ${e.filename}:${e.lineno}: ${e.message}`);
-          throw e;
-        };
-  
-        if (ENVIRONMENT_IS_NODE) {
-          worker.on('message', (data) => worker.onmessage({ data: data }));
-          worker.on('error', (e) => worker.onerror(e));
-        }
-  
-        assert(wasmMemory instanceof WebAssembly.Memory, 'WebAssembly memory should have been loaded by now!');
-        assert(wasmModule instanceof WebAssembly.Module, 'WebAssembly Module should have been loaded by now!');
-  
-        // When running on a pthread, none of the incoming parameters on the module
-        // object are present. Proxy known handlers back to the main thread if specified.
-        var handlers = [];
-        var knownHandlers = [
-          'onExit',
-          'onAbort',
-          'print',
-          'printErr',
-        ];
-        for (var handler of knownHandlers) {
-          if (Module.propertyIsEnumerable(handler)) {
-            handlers.push(handler);
-          }
-        }
-  
-        worker.workerID = PThread.nextWorkerID++;
-  
-        // Ask the new worker to load up the Emscripten-compiled page. This is a heavy operation.
-        worker.postMessage({
-          cmd: 'load',
-          handlers: handlers,
-          wasmMemory,
-          wasmModule,
-          'workerID': worker.workerID,
-        });
-      }),
-  loadWasmModuleToAllWorkers(onMaybeReady) {
-        onMaybeReady();
-      },
-  allocateUnusedWorker() {
-        var worker;
-        var workerOptions = {
-          // This is the way that we signal to the node worker that it is hosting
-          // a pthread.
-          'workerData': 'em-pthread',
-          // This is the way that we signal to the Web Worker that it is hosting
-          // a pthread.
-          'name': 'em-pthread-' + PThread.nextWorkerID,
-        };
-        var pthreadMainJs = _scriptName;
-        // We can't use makeModuleReceiveWithVar here since we want to also
-        // call URL.createObjectURL on the mainScriptUrlOrBlob.
-        if (Module['mainScriptUrlOrBlob']) {
-          pthreadMainJs = Module['mainScriptUrlOrBlob'];
-          if (typeof pthreadMainJs != 'string') {
-            pthreadMainJs = URL.createObjectURL(pthreadMainJs);
-          }
-        }
-        worker = new Worker(pthreadMainJs, workerOptions);
-        PThread.unusedWorkers.push(worker);
-      },
-  getNewWorker() {
-        if (PThread.unusedWorkers.length == 0) {
-  // PTHREAD_POOL_SIZE_STRICT should show a warning and, if set to level `2`, return from the function.
-  // However, if we're in Node.js, then we can create new workers on the fly and PTHREAD_POOL_SIZE_STRICT
-  // should be ignored altogether.
-          if (!ENVIRONMENT_IS_NODE) {
-              err('Tried to spawn a new thread, but the thread pool is exhausted.\n' +
-              'This might result in a deadlock unless some threads eventually exit or the code explicitly breaks out to the event loop.\n' +
-              'If you want to increase the pool size, use setting `-sPTHREAD_POOL_SIZE=...`.'
-                + '\nIf you want to throw an explicit error instead of the risk of deadlocking in those cases, use setting `-sPTHREAD_POOL_SIZE_STRICT=2`.'
-              );
-          }
-          PThread.allocateUnusedWorker();
-          PThread.loadWasmModuleToWorker(PThread.unusedWorkers[0]);
-        }
-        return PThread.unusedWorkers.pop();
-      },
-  };
-
   var callRuntimeCallbacks = (callbacks) => {
       while (callbacks.length > 0) {
         // Pass the module as the first argument.
         callbacks.shift()(Module);
       }
-    };
-
-  
-  
-  var establishStackSpace = (pthread_ptr) => {
-      var stackHigh = HEAPU32[(((pthread_ptr)+(52))>>2)];
-      var stackSize = HEAPU32[(((pthread_ptr)+(56))>>2)];
-      var stackLow = stackHigh - stackSize;
-      assert(stackHigh != 0);
-      assert(stackLow != 0);
-      assert(stackHigh > stackLow, 'stackHigh must be higher then stackLow');
-      // Set stack limits used by `emscripten/stack.h` function.  These limits are
-      // cached in wasm-side globals to make checks as fast as possible.
-      _emscripten_stack_set_limits(stackHigh, stackLow);
-  
-      // Call inside wasm module to set up the stack frame for this pthread in wasm module scope
-      stackRestore(stackHigh);
-  
-      // Write the stack cookie last, after we have set up the proper bounds and
-      // current position of the stack.
-      writeStackCookie();
     };
 
   
@@ -1618,66 +894,14 @@ async function createWasm() {
   }
   Module['getValue'] = getValue;
 
-  
-  
-  
-  
-  var wasmTableMirror = [];
-  
-  /** @type {WebAssembly.Table} */
-  var wasmTable;
-  var getWasmTableEntry = (funcPtr) => {
-      var func = wasmTableMirror[funcPtr];
-      if (!func) {
-        if (funcPtr >= wasmTableMirror.length) wasmTableMirror.length = funcPtr + 1;
-        /** @suppress {checkTypes} */
-        wasmTableMirror[funcPtr] = func = wasmTable.get(funcPtr);
-      }
-      /** @suppress {checkTypes} */
-      assert(wasmTable.get(funcPtr) == func, 'JavaScript-side Wasm function table mirror is out of date!');
-      return func;
-    };
-  var invokeEntryPoint = (ptr, arg) => {
-      // An old thread on this worker may have been canceled without returning the
-      // `runtimeKeepaliveCounter` to zero. Reset it now so the new thread won't
-      // be affected.
-      runtimeKeepaliveCounter = 0;
-  
-      // Same for noExitRuntime.  The default for pthreads should always be false
-      // otherwise pthreads would never complete and attempts to pthread_join to
-      // them would block forever.
-      // pthreads can still choose to set `noExitRuntime` explicitly, or
-      // call emscripten_unwind_to_js_event_loop to extend their lifetime beyond
-      // their main function.  See comment in src/runtime_pthread.js for more.
-      noExitRuntime = 0;
-  
-      // pthread entry points are always of signature 'void *ThreadMain(void *arg)'
-      // Native codebases sometimes spawn threads with other thread entry point
-      // signatures, such as void ThreadMain(void *arg), void *ThreadMain(), or
-      // void ThreadMain().  That is not acceptable per C/C++ specification, but
-      // x86 compiler ABI extensions enable that to work. If you find the
-      // following line to crash, either change the signature to "proper" void
-      // *ThreadMain(void *arg) form, or try linking with the Emscripten linker
-      // flag -sEMULATE_FUNCTION_POINTER_CASTS to add in emulation for this x86
-      // ABI extension.
-  
-      var result = getWasmTableEntry(ptr)(arg);
-  
-      checkStackCookie();
-      function finish(result) {
-        if (keepRuntimeAlive()) {
-          EXITSTATUS = result;
-        } else {
-          __emscripten_thread_exit(result);
-        }
-      }
-      finish(result);
-    };
-
   var noExitRuntime = Module['noExitRuntime'] || true;
 
-
-  var registerTLSInit = (tlsInitFunc) => PThread.tlsInitFunctions.push(tlsInitFunc);
+  var ptrToString = (ptr) => {
+      assert(typeof ptr === 'number');
+      // With CAN_ADDRESS_2GB or MEMORY64, pointers are already unsigned.
+      ptr >>>= 0;
+      return '0x' + ptr.toString(16).padStart(8, '0');
+    };
 
   
     /**
@@ -1700,7 +924,9 @@ async function createWasm() {
     }
   }
 
+  var stackRestore = (val) => __emscripten_stack_restore(val);
 
+  var stackSave = () => _emscripten_stack_get_current();
 
   var warnOnce = (text) => {
       warnOnce.shown ||= {};
@@ -1733,7 +959,7 @@ async function createWasm() {
       while (heapOrArray[endPtr] && !(endPtr >= endIdx)) ++endPtr;
   
       if (endPtr - idx > 16 && heapOrArray.buffer && UTF8Decoder) {
-        return UTF8Decoder.decode(heapOrArray.buffer instanceof ArrayBuffer ? heapOrArray.subarray(idx, endPtr) : heapOrArray.slice(idx, endPtr));
+        return UTF8Decoder.decode(heapOrArray.subarray(idx, endPtr));
       }
       var str = '';
       // If building with TextDecoder, we have already computed the string length
@@ -2024,9 +1250,7 @@ async function createWasm() {
         return (view) => nodeCrypto.randomFillSync(view);
       }
   
-      // like with most Web APIs, we can't use Web Crypto API directly on shared memory,
-      // so we need to create an intermediate buffer and copy it to the destination
-      return (view) => view.set(crypto.getRandomValues(new Uint8Array(view.byteLength)));
+      return (view) => crypto.getRandomValues(view);
     };
   var randomFill = (view) => {
       // Lazily init on the first invocation.
@@ -5149,12 +4373,7 @@ async function createWasm() {
         return ret;
       },
   };
-  
-  var ___syscall_fcntl64 = 
-  function(fd, cmd, varargs) {
-  if (ENVIRONMENT_IS_PTHREAD)
-    return proxyToMainThread(2, 0, 1, fd, cmd, varargs);
-  
+  var ___syscall_fcntl64 = function(fd, cmd, varargs) {
     if (runtimeDebug) err("[library call:___syscall_fcntl64: " + Array.prototype.slice.call(arguments).map(prettyPrint) + "]");
     var ret = (() => { 
   SYSCALLS.varargs = varargs;
@@ -5203,21 +4422,14 @@ async function createWasm() {
    })();
     if (runtimeDebug) err("  [     return:" + prettyPrint(ret));
     return ret;
-  
-  }
-  ;
+  };
 
   
   var stringToUTF8 = (str, outPtr, maxBytesToWrite) => {
       assert(typeof maxBytesToWrite == 'number', 'stringToUTF8(str, outPtr, maxBytesToWrite) is missing the third parameter that specifies the length of the output buffer!');
       return stringToUTF8Array(str, HEAPU8, outPtr, maxBytesToWrite);
     };
-  
-  var ___syscall_getcwd = 
-  function(buf, size) {
-  if (ENVIRONMENT_IS_PTHREAD)
-    return proxyToMainThread(3, 0, 1, buf, size);
-  
+  var ___syscall_getcwd = function(buf, size) {
     if (runtimeDebug) err("[library call:___syscall_getcwd: " + Array.prototype.slice.call(arguments).map(prettyPrint) + "]");
     var ret = (() => { 
   try {
@@ -5235,17 +4447,10 @@ async function createWasm() {
    })();
     if (runtimeDebug) err("  [     return:" + prettyPrint(ret));
     return ret;
-  
-  }
-  ;
+  };
 
   
-  
-  var ___syscall_ioctl = 
-  function(fd, op, varargs) {
-  if (ENVIRONMENT_IS_PTHREAD)
-    return proxyToMainThread(4, 0, 1, fd, op, varargs);
-  
+  var ___syscall_ioctl = function(fd, op, varargs) {
     if (runtimeDebug) err("[library call:___syscall_ioctl: " + Array.prototype.slice.call(arguments).map(prettyPrint) + "]");
     var ret = (() => { 
   SYSCALLS.varargs = varargs;
@@ -5343,17 +4548,10 @@ async function createWasm() {
    })();
     if (runtimeDebug) err("  [     return:" + prettyPrint(ret));
     return ret;
-  
-  }
-  ;
+  };
 
   
-  
-  var ___syscall_openat = 
-  function(dirfd, path, flags, varargs) {
-  if (ENVIRONMENT_IS_PTHREAD)
-    return proxyToMainThread(5, 0, 1, dirfd, path, flags, varargs);
-  
+  var ___syscall_openat = function(dirfd, path, flags, varargs) {
     if (runtimeDebug) err("[library call:___syscall_openat: " + Array.prototype.slice.call(arguments).map(prettyPrint) + "]");
     var ret = (() => { 
   SYSCALLS.varargs = varargs;
@@ -5370,9 +4568,7 @@ async function createWasm() {
    })();
     if (runtimeDebug) err("  [     return:" + prettyPrint(ret));
     return ret;
-  
-  }
-  ;
+  };
 
   function __abort_js() {
     if (runtimeDebug) err("[library call:__abort_js: " + Array.prototype.slice.call(arguments).map(prettyPrint) + "]");
@@ -5380,185 +4576,6 @@ async function createWasm() {
     if (runtimeDebug) err("  [     return:" + prettyPrint(ret));
     return ret;
   }
-
-  var __emscripten_init_main_thread_js = function(tb) {
-    if (runtimeDebug) err("[library call:__emscripten_init_main_thread_js: " + Array.prototype.slice.call(arguments).map(prettyPrint) + "]");
-    var ret = (() => { 
-      // Pass the thread address to the native code where they stored in wasm
-      // globals which act as a form of TLS. Global constructors trying
-      // to access this value will read the wrong value, but that is UB anyway.
-      __emscripten_thread_init(
-        tb,
-        /*is_main=*/!ENVIRONMENT_IS_WORKER,
-        /*is_runtime=*/1,
-        /*can_block=*/!ENVIRONMENT_IS_WEB,
-        /*default_stacksize=*/67108864,
-        /*start_profiling=*/false,
-      );
-      PThread.threadInitTLS();
-     })();
-    if (runtimeDebug) err("  [     return:" + prettyPrint(ret));
-    return ret;
-  };
-
-  
-  
-  
-  
-  
-  var maybeExit = () => {
-      if (!keepRuntimeAlive()) {
-        dbg(`maybeExit: calling exit() implicitly after user callback completed: ${EXITSTATUS}`);
-        try {
-          if (ENVIRONMENT_IS_PTHREAD) __emscripten_thread_exit(EXITSTATUS);
-          else
-          _exit(EXITSTATUS);
-        } catch (e) {
-          handleException(e);
-        }
-      }
-    };
-  var callUserCallback = (func) => {
-      if (ABORT) {
-        err('user callback triggered after runtime exited or application aborted.  Ignoring.');
-        return;
-      }
-      try {
-        func();
-        maybeExit();
-      } catch (e) {
-        handleException(e);
-      }
-    };
-  
-  
-  
-  var __emscripten_thread_mailbox_await = function(pthread_ptr) {
-    if (runtimeDebug) err("[library call:__emscripten_thread_mailbox_await: " + Array.prototype.slice.call(arguments).map(prettyPrint) + "]");
-    var ret = (() => { 
-      if (typeof Atomics.waitAsync === 'function') {
-        // Wait on the pthread's initial self-pointer field because it is easy and
-        // safe to access from sending threads that need to notify the waiting
-        // thread.
-        // TODO: How to make this work with wasm64?
-        var wait = Atomics.waitAsync(HEAP32, ((pthread_ptr)>>2), pthread_ptr);
-        assert(wait.async);
-        wait.value.then(checkMailbox);
-        var waitingAsync = pthread_ptr + 128;
-        Atomics.store(HEAP32, ((waitingAsync)>>2), 1);
-      }
-      // If `Atomics.waitAsync` is not implemented, then we will always fall back
-      // to postMessage and there is no need to do anything here.
-     })();
-    if (runtimeDebug) err("  [     return:" + prettyPrint(ret));
-    return ret;
-  };
-  
-  var checkMailbox = () => {
-      // Only check the mailbox if we have a live pthread runtime. We implement
-      // pthread_self to return 0 if there is no live runtime.
-      var pthread_ptr = _pthread_self();
-      if (pthread_ptr) {
-        // If we are using Atomics.waitAsync as our notification mechanism, wait
-        // for a notification before processing the mailbox to avoid missing any
-        // work that could otherwise arrive after we've finished processing the
-        // mailbox and before we're ready for the next notification.
-        __emscripten_thread_mailbox_await(pthread_ptr);
-        callUserCallback(__emscripten_check_mailbox);
-      }
-    };
-  
-  var __emscripten_notify_mailbox_postmessage = function(targetThread, currThreadId) {
-    if (runtimeDebug) err("[library call:__emscripten_notify_mailbox_postmessage: " + Array.prototype.slice.call(arguments).map(prettyPrint) + "]");
-    var ret = (() => { 
-      if (targetThread == currThreadId) {
-        setTimeout(checkMailbox);
-      } else if (ENVIRONMENT_IS_PTHREAD) {
-        postMessage({targetThread, cmd: 'checkMailbox'});
-      } else {
-        var worker = PThread.pthreads[targetThread];
-        if (!worker) {
-          err(`Cannot send message to thread with ID ${targetThread}, unknown thread ID!`);
-          return;
-        }
-        worker.postMessage({cmd: 'checkMailbox'});
-      }
-     })();
-    if (runtimeDebug) err("  [     return:" + prettyPrint(ret));
-    return ret;
-  };
-
-  
-  var proxiedJSCallArgs = [];
-  
-  var __emscripten_receive_on_main_thread_js = function(funcIndex, emAsmAddr, callingThread, numCallArgs, args) {
-    if (runtimeDebug) err("[library call:__emscripten_receive_on_main_thread_js: " + Array.prototype.slice.call(arguments).map(prettyPrint) + "]");
-    var ret = (() => { 
-      // Sometimes we need to backproxy events to the calling thread (e.g.
-      // HTML5 DOM events handlers such as
-      // emscripten_set_mousemove_callback()), so keep track in a globally
-      // accessible variable about the thread that initiated the proxying.
-      numCallArgs /= 2;
-      proxiedJSCallArgs.length = numCallArgs;
-      var b = ((args)>>3);
-      for (var i = 0; i < numCallArgs; i++) {
-        if (HEAP64[b + 2*i]) {
-          // It's a BigInt.
-          proxiedJSCallArgs[i] = HEAP64[b + 2*i + 1];
-        } else {
-          // It's a Number.
-          proxiedJSCallArgs[i] = HEAPF64[b + 2*i + 1];
-        }
-      }
-      // Proxied JS library funcs use funcIndex and EM_ASM functions use emAsmAddr
-      assert(!emAsmAddr);
-      var func = proxiedFunctionTable[funcIndex];
-      assert(!(funcIndex && emAsmAddr));
-      assert(func.length == numCallArgs, 'Call args mismatch in _emscripten_receive_on_main_thread_js');
-      PThread.currentProxiedOperationCallerThread = callingThread;
-      var rtn = func(...proxiedJSCallArgs);
-      PThread.currentProxiedOperationCallerThread = 0;
-      // Proxied functions can return any type except bigint.  All other types
-      // cooerce to f64/double (the return type of this function in C) but not
-      // bigint.
-      assert(typeof rtn != "bigint");
-      return rtn;
-     })();
-    if (runtimeDebug) err("  [     return:" + prettyPrint(ret));
-    return ret;
-  };
-
-  var __emscripten_thread_cleanup = function(thread) {
-    if (runtimeDebug) err("[library call:__emscripten_thread_cleanup: " + Array.prototype.slice.call(arguments).map(prettyPrint) + "]");
-    var ret = (() => { 
-      // Called when a thread needs to be cleaned up so it can be reused.
-      // A thread is considered reusable when it either returns from its
-      // entry point, calls pthread_exit, or acts upon a cancellation.
-      // Detached threads are responsible for calling this themselves,
-      // otherwise pthread_join is responsible for calling this.
-      if (!ENVIRONMENT_IS_PTHREAD) cleanupThread(thread);
-      else postMessage({ cmd: 'cleanupThread', thread });
-     })();
-    if (runtimeDebug) err("  [     return:" + prettyPrint(ret));
-    return ret;
-  };
-
-
-  var __emscripten_thread_set_strongref = function(thread) {
-    if (runtimeDebug) err("[library call:__emscripten_thread_set_strongref: " + Array.prototype.slice.call(arguments).map(prettyPrint) + "]");
-    var ret = (() => { 
-      // Called when a thread needs to be strongly referenced.
-      // Currently only used for:
-      // - keeping the "main" thread alive in PROXY_TO_PTHREAD mode;
-      // - crashed threads that needs to propagate the uncaught exception
-      //   back to the main thread.
-      if (ENVIRONMENT_IS_NODE) {
-        PThread.pthreads[thread].ref();
-      }
-     })();
-    if (runtimeDebug) err("  [     return:" + prettyPrint(ret));
-    return ret;
-  };
 
   var __emscripten_throw_longjmp = function() {
     if (runtimeDebug) err("[library call:__emscripten_throw_longjmp: " + Array.prototype.slice.call(arguments).map(prettyPrint) + "]");
@@ -5628,82 +4645,6 @@ async function createWasm() {
     return ret;
   };
 
-  function _emscripten_get_now() {
-    if (runtimeDebug) err("[library call:_emscripten_get_now: " + Array.prototype.slice.call(arguments).map(prettyPrint) + "]");
-    var ret = performance.timeOrigin + performance.now()
-    if (runtimeDebug) err("  [     return:" + prettyPrint(ret));
-    return ret;
-  }
-  
-  function _emscripten_date_now() {
-    if (runtimeDebug) err("[library call:_emscripten_date_now: " + Array.prototype.slice.call(arguments).map(prettyPrint) + "]");
-    var ret = Date.now()
-    if (runtimeDebug) err("  [     return:" + prettyPrint(ret));
-    return ret;
-  }
-  
-  var nowIsMonotonic = 1;
-  
-  var checkWasiClock = (clock_id) => clock_id >= 0 && clock_id <= 3;
-  
-  var _clock_time_get = function(clk_id, ignored_precision, ptime) {
-    ignored_precision = bigintToI53Checked(ignored_precision);
-  
-    
-    if (runtimeDebug) err("[library call:_clock_time_get: " + Array.prototype.slice.call(arguments).map(prettyPrint) + "]");
-    var ret = (() => { 
-      if (!checkWasiClock(clk_id)) {
-        return 28;
-      }
-      var now;
-      // all wasi clocks but realtime are monotonic
-      if (clk_id === 0) {
-        now = _emscripten_date_now();
-      } else if (nowIsMonotonic) {
-        now = _emscripten_get_now();
-      } else {
-        return 52;
-      }
-      // "now" is in ms, and wasi times are in ns.
-      var nsec = Math.round(now * 1000 * 1000);
-      HEAP64[((ptime)>>3)] = BigInt(nsec);
-      return 0;
-     })();
-    if (runtimeDebug) err("  [     return:" + prettyPrint(ret));
-    return ret;
-  ;
-  };
-
-  
-  var _emscripten_check_blocking_allowed = function() {
-    if (runtimeDebug) err("[library call:_emscripten_check_blocking_allowed: " + Array.prototype.slice.call(arguments).map(prettyPrint) + "]");
-    var ret = (() => { 
-      if (ENVIRONMENT_IS_NODE) return;
-  
-      if (ENVIRONMENT_IS_WORKER) return; // Blocking in a worker/pthread is fine.
-  
-      warnOnce('Blocking on the main thread is very dangerous, see https://emscripten.org/docs/porting/pthreads.html#blocking-on-the-main-browser-thread');
-  
-     })();
-    if (runtimeDebug) err("  [     return:" + prettyPrint(ret));
-    return ret;
-  };
-
-  var runtimeKeepalivePush = () => {
-      runtimeKeepaliveCounter += 1;
-      dbg(`runtimeKeepalivePush -> counter=${runtimeKeepaliveCounter}`);
-    };
-  var _emscripten_exit_with_live_runtime = function() {
-    if (runtimeDebug) err("[library call:_emscripten_exit_with_live_runtime: " + Array.prototype.slice.call(arguments).map(prettyPrint) + "]");
-    var ret = (() => { 
-      runtimeKeepalivePush();
-      throw 'unwind';
-     })();
-    if (runtimeDebug) err("  [     return:" + prettyPrint(ret));
-    return ret;
-  };
-
-
   var getHeapMax = () =>
       HEAPU8.length;
   
@@ -5766,12 +4707,7 @@ async function createWasm() {
       // Null-terminate the string
       HEAP8[buffer] = 0;
     };
-  
-  var _environ_get = 
-  function(__environ, environ_buf) {
-  if (ENVIRONMENT_IS_PTHREAD)
-    return proxyToMainThread(6, 0, 1, __environ, environ_buf);
-  
+  var _environ_get = function(__environ, environ_buf) {
     if (runtimeDebug) err("[library call:_environ_get: " + Array.prototype.slice.call(arguments).map(prettyPrint) + "]");
     var ret = (() => { 
       var bufSize = 0;
@@ -5785,16 +4721,9 @@ async function createWasm() {
      })();
     if (runtimeDebug) err("  [     return:" + prettyPrint(ret));
     return ret;
-  
-  }
-  ;
+  };
 
-  
-  var _environ_sizes_get = 
-  function(penviron_count, penviron_buf_size) {
-  if (ENVIRONMENT_IS_PTHREAD)
-    return proxyToMainThread(7, 0, 1, penviron_count, penviron_buf_size);
-  
+  var _environ_sizes_get = function(penviron_count, penviron_buf_size) {
     if (runtimeDebug) err("[library call:_environ_sizes_get: " + Array.prototype.slice.call(arguments).map(prettyPrint) + "]");
     var ret = (() => { 
       var strings = getEnvStrings();
@@ -5806,17 +4735,46 @@ async function createWasm() {
      })();
     if (runtimeDebug) err("  [     return:" + prettyPrint(ret));
     return ret;
-  
-  }
-  ;
-
+  };
 
   
-  var _fd_close = 
-  function(fd) {
-  if (ENVIRONMENT_IS_PTHREAD)
-    return proxyToMainThread(8, 0, 1, fd);
+  var runtimeKeepaliveCounter = 0;
+  var keepRuntimeAlive = () => noExitRuntime || runtimeKeepaliveCounter > 0;
+  var _proc_exit = function(code) {
+    if (runtimeDebug) err("[library call:_proc_exit: " + Array.prototype.slice.call(arguments).map(prettyPrint) + "]");
+    var ret = (() => { 
+      dbg(`proc_exit: ${code}`);
+      EXITSTATUS = code;
+      if (!keepRuntimeAlive()) {
+        Module['onExit']?.(code);
+        ABORT = true;
+      }
+      quit_(code, new ExitStatus(code));
+     })();
+    if (runtimeDebug) err("  [     return:" + prettyPrint(ret));
+    return ret;
+  };
   
+  
+  /** @suppress {duplicate } */
+  /** @param {boolean|number=} implicit */
+  var exitJS = (status, implicit) => {
+      EXITSTATUS = status;
+  
+      checkUnflushedContent();
+  
+      // if exit() was called explicitly, warn the user if the runtime isn't actually being shut down
+      if (keepRuntimeAlive() && !implicit) {
+        var msg = `program exited (with status: ${status}), but keepRuntimeAlive() is set (counter=${runtimeKeepaliveCounter}) due to an async operation, so halting execution but not exiting the runtime or preventing further async execution (you can use emscripten_force_exit, if you want to force a true shutdown)`;
+        readyPromiseReject(msg);
+        err(msg);
+      }
+  
+      _proc_exit(status);
+    };
+  var _exit = exitJS;
+
+  var _fd_close = function(fd) {
     if (runtimeDebug) err("[library call:_fd_close: " + Array.prototype.slice.call(arguments).map(prettyPrint) + "]");
     var ret = (() => { 
   try {
@@ -5831,16 +4789,9 @@ async function createWasm() {
    })();
     if (runtimeDebug) err("  [     return:" + prettyPrint(ret));
     return ret;
-  
-  }
-  ;
+  };
 
-  
-  var _fd_fdstat_get = 
-  function(fd, pbuf) {
-  if (ENVIRONMENT_IS_PTHREAD)
-    return proxyToMainThread(9, 0, 1, fd, pbuf);
-  
+  var _fd_fdstat_get = function(fd, pbuf) {
     if (runtimeDebug) err("[library call:_fd_fdstat_get: " + Array.prototype.slice.call(arguments).map(prettyPrint) + "]");
     var ret = (() => { 
   try {
@@ -5869,9 +4820,7 @@ async function createWasm() {
    })();
     if (runtimeDebug) err("  [     return:" + prettyPrint(ret));
     return ret;
-  
-  }
-  ;
+  };
 
   /** @param {number=} offset */
   var doReadv = (stream, iov, iovcnt, offset) => {
@@ -5891,12 +4840,7 @@ async function createWasm() {
       return ret;
     };
   
-  
-  var _fd_read = 
-  function(fd, iov, iovcnt, pnum) {
-  if (ENVIRONMENT_IS_PTHREAD)
-    return proxyToMainThread(10, 0, 1, fd, iov, iovcnt, pnum);
-  
+  var _fd_read = function(fd, iov, iovcnt, pnum) {
     if (runtimeDebug) err("[library call:_fd_read: " + Array.prototype.slice.call(arguments).map(prettyPrint) + "]");
     var ret = (() => { 
   try {
@@ -5912,17 +4856,14 @@ async function createWasm() {
    })();
     if (runtimeDebug) err("  [     return:" + prettyPrint(ret));
     return ret;
-  
-  }
-  ;
+  };
 
   
+  var INT53_MAX = 9007199254740992;
   
-  var _fd_seek = 
-  function(fd, offset, whence, newOffset) {
-  if (ENVIRONMENT_IS_PTHREAD)
-    return proxyToMainThread(11, 0, 1, fd, offset, whence, newOffset);
-  
+  var INT53_MIN = -9007199254740992;
+  var bigintToI53Checked = (num) => (num < INT53_MIN || num > INT53_MAX) ? NaN : Number(num);
+  var _fd_seek = function(fd, offset, whence, newOffset) {
     offset = bigintToI53Checked(offset);
   
     
@@ -5944,9 +4885,7 @@ async function createWasm() {
     if (runtimeDebug) err("  [     return:" + prettyPrint(ret));
     return ret;
   ;
-  
-  }
-  ;
+  };
 
   /** @param {number=} offset */
   var doWritev = (stream, iov, iovcnt, offset) => {
@@ -5969,12 +4908,7 @@ async function createWasm() {
       return ret;
     };
   
-  
-  var _fd_write = 
-  function(fd, iov, iovcnt, pnum) {
-  if (ENVIRONMENT_IS_PTHREAD)
-    return proxyToMainThread(12, 0, 1, fd, iov, iovcnt, pnum);
-  
+  var _fd_write = function(fd, iov, iovcnt, pnum) {
     if (runtimeDebug) err("[library call:_fd_write: " + Array.prototype.slice.call(arguments).map(prettyPrint) + "]");
     var ret = (() => { 
   try {
@@ -5990,14 +4924,31 @@ async function createWasm() {
    })();
     if (runtimeDebug) err("  [     return:" + prettyPrint(ret));
     return ret;
-  
-  }
-  ;
+  };
 
 
+  var handleException = (e) => {
+      // Certain exception types we do not treat as errors since they are used for
+      // internal control flow.
+      // 1. ExitStatus, which is thrown by exit()
+      // 2. "unwind", which is thrown by emscripten_unwind_to_js_event_loop() and others
+      //    that wish to return to JS event loop.
+      if (e instanceof ExitStatus || e == 'unwind') {
+        dbg(`handleException: unwinding: EXITSTATUS=${EXITSTATUS}`);
+        return EXITSTATUS;
+      }
+      checkStackCookie();
+      if (e instanceof WebAssembly.RuntimeError) {
+        if (_emscripten_stack_get_current() <= 0) {
+          err('Stack overflow detected.  You can try increasing -sSTACK_SIZE (currently set to 67108864)');
+        }
+      }
+      quit_(1, e);
+    };
 
   
   
+  var stackAlloc = (sz) => __emscripten_stack_alloc(sz);
   var stringToUTF8OnStack = (str) => {
       var size = lengthBytesUTF8(str) + 1;
       var ret = stackAlloc(size);
@@ -6005,6 +4956,21 @@ async function createWasm() {
       return ret;
     };
 
+  var wasmTableMirror = [];
+  
+  /** @type {WebAssembly.Table} */
+  var wasmTable;
+  var getWasmTableEntry = (funcPtr) => {
+      var func = wasmTableMirror[funcPtr];
+      if (!func) {
+        if (funcPtr >= wasmTableMirror.length) wasmTableMirror.length = funcPtr + 1;
+        /** @suppress {checkTypes} */
+        wasmTableMirror[funcPtr] = func = wasmTable.get(funcPtr);
+      }
+      /** @suppress {checkTypes} */
+      assert(wasmTable.get(funcPtr) == func, 'JavaScript-side Wasm function table mirror is out of date!');
+      return func;
+    };
 
 
   var getCFunc = (ident) => {
@@ -6090,6 +5056,7 @@ async function createWasm() {
     };
 
 
+
   var FS_createPath = FS.createPath;
 
 
@@ -6132,7 +5099,6 @@ async function createWasm() {
     };
   var getExceptionMessage = (ptr) => getExceptionMessageCommon(ptr);
   Module['getExceptionMessage'] = getExceptionMessage;
-PThread.init();;
 
   FS.createPreloadedFile = FS_createPreloadedFile;
   FS.staticInit();
@@ -6169,214 +5135,149 @@ if (ENVIRONMENT_IS_NODE) { NODEFS.staticInit(); };
       for (var _key in NODERAWFS) {
         FS[_key] = _wrapNodeError(NODERAWFS[_key]);
       };
-
-// proxiedFunctionTable specifies the list of functions that can be called
-// either synchronously or asynchronously from other threads in postMessage()d
-// or internally queued events. This way a pthread in a Worker can synchronously
-// access e.g. the DOM on the main thread.
-var proxiedFunctionTable = [
-  _proc_exit,
-  exitOnMainThread,
-  ___syscall_fcntl64,
-  ___syscall_getcwd,
-  ___syscall_ioctl,
-  ___syscall_openat,
-  _environ_get,
-  _environ_sizes_get,
-  _fd_close,
-  _fd_fdstat_get,
-  _fd_read,
-  _fd_seek,
-  _fd_write
-];
-
 function checkIncomingModuleAPI() {
   ignoredModuleProp('fetchSettings');
 }
-var wasmImports;
-function assignWasmImports() {
-  wasmImports = {
-    /** @export */
-    __assert_fail: ___assert_fail,
-    /** @export */
-    __cxa_begin_catch: ___cxa_begin_catch,
-    /** @export */
-    __cxa_end_catch: ___cxa_end_catch,
-    /** @export */
-    __cxa_find_matching_catch_2: ___cxa_find_matching_catch_2,
-    /** @export */
-    __cxa_find_matching_catch_3: ___cxa_find_matching_catch_3,
-    /** @export */
-    __cxa_rethrow: ___cxa_rethrow,
-    /** @export */
-    __cxa_throw: ___cxa_throw,
-    /** @export */
-    __resumeException: ___resumeException,
-    /** @export */
-    __syscall_fcntl64: ___syscall_fcntl64,
-    /** @export */
-    __syscall_getcwd: ___syscall_getcwd,
-    /** @export */
-    __syscall_ioctl: ___syscall_ioctl,
-    /** @export */
-    __syscall_openat: ___syscall_openat,
-    /** @export */
-    _abort_js: __abort_js,
-    /** @export */
-    _emscripten_init_main_thread_js: __emscripten_init_main_thread_js,
-    /** @export */
-    _emscripten_notify_mailbox_postmessage: __emscripten_notify_mailbox_postmessage,
-    /** @export */
-    _emscripten_receive_on_main_thread_js: __emscripten_receive_on_main_thread_js,
-    /** @export */
-    _emscripten_thread_cleanup: __emscripten_thread_cleanup,
-    /** @export */
-    _emscripten_thread_mailbox_await: __emscripten_thread_mailbox_await,
-    /** @export */
-    _emscripten_thread_set_strongref: __emscripten_thread_set_strongref,
-    /** @export */
-    _emscripten_throw_longjmp: __emscripten_throw_longjmp,
-    /** @export */
-    _tzset_js: __tzset_js,
-    /** @export */
-    clock_time_get: _clock_time_get,
-    /** @export */
-    emscripten_check_blocking_allowed: _emscripten_check_blocking_allowed,
-    /** @export */
-    emscripten_exit_with_live_runtime: _emscripten_exit_with_live_runtime,
-    /** @export */
-    emscripten_get_now: _emscripten_get_now,
-    /** @export */
-    emscripten_resize_heap: _emscripten_resize_heap,
-    /** @export */
-    environ_get: _environ_get,
-    /** @export */
-    environ_sizes_get: _environ_sizes_get,
-    /** @export */
-    exit: _exit,
-    /** @export */
-    fd_close: _fd_close,
-    /** @export */
-    fd_fdstat_get: _fd_fdstat_get,
-    /** @export */
-    fd_read: _fd_read,
-    /** @export */
-    fd_seek: _fd_seek,
-    /** @export */
-    fd_write: _fd_write,
-    /** @export */
-    invoke_diii,
-    /** @export */
-    invoke_fiii,
-    /** @export */
-    invoke_i,
-    /** @export */
-    invoke_ii,
-    /** @export */
-    invoke_iii,
-    /** @export */
-    invoke_iiii,
-    /** @export */
-    invoke_iiiii,
-    /** @export */
-    invoke_iiiiii,
-    /** @export */
-    invoke_iiiiiii,
-    /** @export */
-    invoke_iiiiiiii,
-    /** @export */
-    invoke_iiiiiiiii,
-    /** @export */
-    invoke_iiiiiiiiii,
-    /** @export */
-    invoke_iiiiiiiiiii,
-    /** @export */
-    invoke_iiiiiiiiiiii,
-    /** @export */
-    invoke_iiiiiiiiiiiii,
-    /** @export */
-    invoke_jiiii,
-    /** @export */
-    invoke_v,
-    /** @export */
-    invoke_vi,
-    /** @export */
-    invoke_vidd,
-    /** @export */
-    invoke_vii,
-    /** @export */
-    invoke_viidiiii,
-    /** @export */
-    invoke_viifiiii,
-    /** @export */
-    invoke_viii,
-    /** @export */
-    invoke_viiidi,
-    /** @export */
-    invoke_viiifi,
-    /** @export */
-    invoke_viiii,
-    /** @export */
-    invoke_viiiii,
-    /** @export */
-    invoke_viiiiii,
-    /** @export */
-    invoke_viiiiiii,
-    /** @export */
-    invoke_viiiiiiiii,
-    /** @export */
-    invoke_viiiiiiiiii,
-    /** @export */
-    invoke_viiiiiiiiiiiiiii,
-    /** @export */
-    invoke_viijjiiii,
-    /** @export */
-    memory: wasmMemory
-  };
-}
+var wasmImports = {
+  /** @export */
+  __assert_fail: ___assert_fail,
+  /** @export */
+  __cxa_begin_catch: ___cxa_begin_catch,
+  /** @export */
+  __cxa_end_catch: ___cxa_end_catch,
+  /** @export */
+  __cxa_find_matching_catch_2: ___cxa_find_matching_catch_2,
+  /** @export */
+  __cxa_find_matching_catch_3: ___cxa_find_matching_catch_3,
+  /** @export */
+  __cxa_rethrow: ___cxa_rethrow,
+  /** @export */
+  __cxa_throw: ___cxa_throw,
+  /** @export */
+  __resumeException: ___resumeException,
+  /** @export */
+  __syscall_fcntl64: ___syscall_fcntl64,
+  /** @export */
+  __syscall_getcwd: ___syscall_getcwd,
+  /** @export */
+  __syscall_ioctl: ___syscall_ioctl,
+  /** @export */
+  __syscall_openat: ___syscall_openat,
+  /** @export */
+  _abort_js: __abort_js,
+  /** @export */
+  _emscripten_throw_longjmp: __emscripten_throw_longjmp,
+  /** @export */
+  _tzset_js: __tzset_js,
+  /** @export */
+  emscripten_resize_heap: _emscripten_resize_heap,
+  /** @export */
+  environ_get: _environ_get,
+  /** @export */
+  environ_sizes_get: _environ_sizes_get,
+  /** @export */
+  exit: _exit,
+  /** @export */
+  fd_close: _fd_close,
+  /** @export */
+  fd_fdstat_get: _fd_fdstat_get,
+  /** @export */
+  fd_read: _fd_read,
+  /** @export */
+  fd_seek: _fd_seek,
+  /** @export */
+  fd_write: _fd_write,
+  /** @export */
+  invoke_diii,
+  /** @export */
+  invoke_fiii,
+  /** @export */
+  invoke_i,
+  /** @export */
+  invoke_ii,
+  /** @export */
+  invoke_iii,
+  /** @export */
+  invoke_iiii,
+  /** @export */
+  invoke_iiiii,
+  /** @export */
+  invoke_iiiiii,
+  /** @export */
+  invoke_iiiiiii,
+  /** @export */
+  invoke_iiiiiiii,
+  /** @export */
+  invoke_iiiiiiiii,
+  /** @export */
+  invoke_iiiiiiiiii,
+  /** @export */
+  invoke_iiiiiiiiiii,
+  /** @export */
+  invoke_iiiiiiiiiiii,
+  /** @export */
+  invoke_iiiiiiiiiiiii,
+  /** @export */
+  invoke_jiiii,
+  /** @export */
+  invoke_v,
+  /** @export */
+  invoke_vi,
+  /** @export */
+  invoke_vidd,
+  /** @export */
+  invoke_vii,
+  /** @export */
+  invoke_viidiiii,
+  /** @export */
+  invoke_viifiiii,
+  /** @export */
+  invoke_viii,
+  /** @export */
+  invoke_viiidi,
+  /** @export */
+  invoke_viiifi,
+  /** @export */
+  invoke_viiii,
+  /** @export */
+  invoke_viiiii,
+  /** @export */
+  invoke_viiiiii,
+  /** @export */
+  invoke_viiiiiii,
+  /** @export */
+  invoke_viiiiiiiii,
+  /** @export */
+  invoke_viiiiiiiiii,
+  /** @export */
+  invoke_viiiiiiiiiiiiiii,
+  /** @export */
+  invoke_viijjiiii
+};
 var wasmExports = await createWasm();
 var ___wasm_call_ctors = createExportWrapper('__wasm_call_ctors', 0);
-var _malloc = Module['_malloc'] = createExportWrapper('malloc', 1);
 var _generateImageSourceSet = Module['_generateImageSourceSet'] = createExportWrapper('generateImageSourceSet', 3);
 var _fflush = createExportWrapper('fflush', 1);
+var _malloc = Module['_malloc'] = createExportWrapper('malloc', 1);
+var _saveImage = Module['_saveImage'] = createExportWrapper('saveImage', 3);
 var ___cxa_free_exception = createExportWrapper('__cxa_free_exception', 1);
 var _free = Module['_free'] = createExportWrapper('free', 1);
 var _strerror = createExportWrapper('strerror', 1);
 var _main = Module['_main'] = createExportWrapper('__main_argc_argv', 2);
-var __emscripten_tls_init = createExportWrapper('_emscripten_tls_init', 0);
-var _pthread_self = () => (_pthread_self = wasmExports['pthread_self'])();
-var __emscripten_thread_init = createExportWrapper('_emscripten_thread_init', 6);
-var __emscripten_thread_crashed = createExportWrapper('_emscripten_thread_crashed', 0);
-var _emscripten_stack_get_base = () => (_emscripten_stack_get_base = wasmExports['emscripten_stack_get_base'])();
-var _emscripten_stack_get_end = () => (_emscripten_stack_get_end = wasmExports['emscripten_stack_get_end'])();
-var __emscripten_run_on_main_thread_js = createExportWrapper('_emscripten_run_on_main_thread_js', 5);
-var __emscripten_thread_free_data = createExportWrapper('_emscripten_thread_free_data', 1);
-var __emscripten_thread_exit = createExportWrapper('_emscripten_thread_exit', 1);
-var __emscripten_check_mailbox = createExportWrapper('_emscripten_check_mailbox', 0);
 var _setThrew = createExportWrapper('setThrew', 2);
 var __emscripten_tempret_set = createExportWrapper('_emscripten_tempret_set', 1);
-var _emscripten_stack_init = () => (_emscripten_stack_init = wasmExports['emscripten_stack_init'])();
-var _emscripten_stack_set_limits = (a0, a1) => (_emscripten_stack_set_limits = wasmExports['emscripten_stack_set_limits'])(a0, a1);
-var _emscripten_stack_get_free = () => (_emscripten_stack_get_free = wasmExports['emscripten_stack_get_free'])();
-var __emscripten_stack_restore = (a0) => (__emscripten_stack_restore = wasmExports['_emscripten_stack_restore'])(a0);
-var __emscripten_stack_alloc = (a0) => (__emscripten_stack_alloc = wasmExports['_emscripten_stack_alloc'])(a0);
-var _emscripten_stack_get_current = () => (_emscripten_stack_get_current = wasmExports['emscripten_stack_get_current'])();
+var _emscripten_stack_init = wasmExports['emscripten_stack_init']
+var _emscripten_stack_get_free = wasmExports['emscripten_stack_get_free']
+var _emscripten_stack_get_base = wasmExports['emscripten_stack_get_base']
+var _emscripten_stack_get_end = wasmExports['emscripten_stack_get_end']
+var __emscripten_stack_restore = wasmExports['_emscripten_stack_restore']
+var __emscripten_stack_alloc = wasmExports['_emscripten_stack_alloc']
+var _emscripten_stack_get_current = wasmExports['emscripten_stack_get_current']
 var ___cxa_decrement_exception_refcount = createExportWrapper('__cxa_decrement_exception_refcount', 1);
 var ___cxa_increment_exception_refcount = createExportWrapper('__cxa_increment_exception_refcount', 1);
 var ___get_exception_message = createExportWrapper('__get_exception_message', 3);
 var ___cxa_can_catch = createExportWrapper('__cxa_can_catch', 3);
 var ___cxa_get_exception_ptr = createExportWrapper('__cxa_get_exception_ptr', 1);
-
-function invoke_viii(index,a1,a2,a3) {
-  var sp = stackSave();
-  try {
-    getWasmTableEntry(index)(a1,a2,a3);
-  } catch(e) {
-    stackRestore(sp);
-    if (!(e instanceof EmscriptenEH)) throw e;
-    _setThrew(1, 0);
-  }
-}
 
 function invoke_vi(index,a1) {
   var sp = stackSave();
@@ -6393,6 +5294,50 @@ function invoke_ii(index,a1) {
   var sp = stackSave();
   try {
     return getWasmTableEntry(index)(a1);
+  } catch(e) {
+    stackRestore(sp);
+    if (!(e instanceof EmscriptenEH)) throw e;
+    _setThrew(1, 0);
+  }
+}
+
+function invoke_iiiiii(index,a1,a2,a3,a4,a5) {
+  var sp = stackSave();
+  try {
+    return getWasmTableEntry(index)(a1,a2,a3,a4,a5);
+  } catch(e) {
+    stackRestore(sp);
+    if (!(e instanceof EmscriptenEH)) throw e;
+    _setThrew(1, 0);
+  }
+}
+
+function invoke_viiiii(index,a1,a2,a3,a4,a5) {
+  var sp = stackSave();
+  try {
+    getWasmTableEntry(index)(a1,a2,a3,a4,a5);
+  } catch(e) {
+    stackRestore(sp);
+    if (!(e instanceof EmscriptenEH)) throw e;
+    _setThrew(1, 0);
+  }
+}
+
+function invoke_vii(index,a1,a2) {
+  var sp = stackSave();
+  try {
+    getWasmTableEntry(index)(a1,a2);
+  } catch(e) {
+    stackRestore(sp);
+    if (!(e instanceof EmscriptenEH)) throw e;
+    _setThrew(1, 0);
+  }
+}
+
+function invoke_viii(index,a1,a2,a3) {
+  var sp = stackSave();
+  try {
+    getWasmTableEntry(index)(a1,a2,a3);
   } catch(e) {
     stackRestore(sp);
     if (!(e instanceof EmscriptenEH)) throw e;
@@ -6455,21 +5400,10 @@ function invoke_iii(index,a1,a2) {
   }
 }
 
-function invoke_vii(index,a1,a2) {
+function invoke_iiiiiii(index,a1,a2,a3,a4,a5,a6) {
   var sp = stackSave();
   try {
-    getWasmTableEntry(index)(a1,a2);
-  } catch(e) {
-    stackRestore(sp);
-    if (!(e instanceof EmscriptenEH)) throw e;
-    _setThrew(1, 0);
-  }
-}
-
-function invoke_iiiiii(index,a1,a2,a3,a4,a5) {
-  var sp = stackSave();
-  try {
-    return getWasmTableEntry(index)(a1,a2,a3,a4,a5);
+    return getWasmTableEntry(index)(a1,a2,a3,a4,a5,a6);
   } catch(e) {
     stackRestore(sp);
     if (!(e instanceof EmscriptenEH)) throw e;
@@ -6558,28 +5492,6 @@ function invoke_iiiiiiiii(index,a1,a2,a3,a4,a5,a6,a7,a8) {
   var sp = stackSave();
   try {
     return getWasmTableEntry(index)(a1,a2,a3,a4,a5,a6,a7,a8);
-  } catch(e) {
-    stackRestore(sp);
-    if (!(e instanceof EmscriptenEH)) throw e;
-    _setThrew(1, 0);
-  }
-}
-
-function invoke_iiiiiii(index,a1,a2,a3,a4,a5,a6) {
-  var sp = stackSave();
-  try {
-    return getWasmTableEntry(index)(a1,a2,a3,a4,a5,a6);
-  } catch(e) {
-    stackRestore(sp);
-    if (!(e instanceof EmscriptenEH)) throw e;
-    _setThrew(1, 0);
-  }
-}
-
-function invoke_viiiii(index,a1,a2,a3,a4,a5) {
-  var sp = stackSave();
-  try {
-    getWasmTableEntry(index)(a1,a2,a3,a4,a5);
   } catch(e) {
     stackRestore(sp);
     if (!(e instanceof EmscriptenEH)) throw e;
@@ -6743,6 +5655,7 @@ Module['FS_createPreloadedFile'] = FS_createPreloadedFile;
 Module['FS_unlink'] = FS_unlink;
 Module['FS_createPath'] = FS_createPath;
 Module['FS_createDevice'] = FS_createDevice;
+Module['FS'] = FS;
 Module['FS_createDataFile'] = FS_createDataFile;
 Module['FS_createLazyFile'] = FS_createLazyFile;
 var missingLibrarySymbols = [
@@ -6771,7 +5684,10 @@ var missingLibrarySymbols = [
   'autoResumeAudioContext',
   'getDynCaller',
   'dynCall',
+  'runtimeKeepalivePush',
   'runtimeKeepalivePop',
+  'callUserCallback',
+  'maybeExit',
   'asmjsMangle',
   'HandleAllocator',
   'getNativeTypeSize',
@@ -6841,15 +5757,12 @@ var missingLibrarySymbols = [
   'fillBatteryEventData',
   'battery',
   'registerBatteryEventCallback',
-  'setCanvasElementSizeCallingThread',
-  'setCanvasElementSizeMainThread',
   'setCanvasElementSize',
-  'getCanvasSizeCallingThread',
-  'getCanvasSizeMainThread',
   'getCanvasElementSize',
   'jsStackTrace',
   'getCallstack',
   'convertPCtoSourceLocation',
+  'checkWasiClock',
   'wasiRightsToMuslOFlags',
   'wasiOFlagsToMuslOFlags',
   'safeSetTimeout',
@@ -6891,7 +5804,6 @@ var missingLibrarySymbols = [
   'emscriptenWebGLGetVertexAttrib',
   '__glGetActiveAttribOrUniform',
   'writeGLArray',
-  'emscripten_webgl_destroy_context_before_on_calling_thread',
   'registerWebGlEventCallback',
   'runAndAbortIfError',
   'ALLOC_NORMAL',
@@ -6946,9 +5858,6 @@ var unexportedSymbols = [
   'getExecutableName',
   'handleException',
   'keepRuntimeAlive',
-  'runtimeKeepalivePush',
-  'callUserCallback',
-  'maybeExit',
   'asyncLoad',
   'alignMemory',
   'mmapAlloc',
@@ -6980,7 +5889,6 @@ var unexportedSymbols = [
   'UNWIND_CACHE',
   'ExitStatus',
   'getEnvStrings',
-  'checkWasiClock',
   'doReadv',
   'doWritev',
   'initRandomFill',
@@ -7012,7 +5920,6 @@ var unexportedSymbols = [
   'FS_stdin_getChar_buffer',
   'FS_stdin_getChar',
   'FS_readFile',
-  'FS',
   'MEMFS',
   'TTY',
   'PIPEFS',
@@ -7034,16 +5941,6 @@ var unexportedSymbols = [
   'allocateUTF8OnStack',
   'print',
   'printErr',
-  'PThread',
-  'terminateWorker',
-  'cleanupThread',
-  'registerTLSInit',
-  'spawnThread',
-  'exitOnMainThread',
-  'proxyToMainThread',
-  'proxiedJSCallArgs',
-  'invokeEntryPoint',
-  'checkMailbox',
 ];
 unexportedSymbols.forEach(unexportedRuntimeSymbol);
 
@@ -7084,8 +5981,6 @@ function stackCheckInit() {
   // This is normally called automatically during __wasm_call_ctors but need to
   // get these values before even running any of the ctors so we call it redundantly
   // here.
-  // See $establishStackSpace for the equivalent code that runs on a thread
-  assert(!ENVIRONMENT_IS_PTHREAD);
   _emscripten_stack_init();
   // TODO(sbc): Move writeStackCookie to native to to avoid this.
   writeStackCookie();
@@ -7096,12 +5991,6 @@ function run(args = arguments_) {
   if (runDependencies > 0) {
     dbg('run() called, but dependencies remain, so not running');
     dependenciesFulfilled = run;
-    return;
-  }
-
-  if ((ENVIRONMENT_IS_PTHREAD)) {
-    readyPromiseResolve(Module);
-    initRuntime();
     return;
   }
 
@@ -7249,9 +6138,3 @@ if (typeof exports === 'object' && typeof module === 'object') {
   module.exports.default = Module;
 } else if (typeof define === 'function' && define['amd'])
   define([], () => Module);
-var isPthread = globalThis.self?.name?.startsWith('em-pthread');
-var isNode = typeof globalThis.process?.versions?.node == 'string';
-if (isNode) isPthread = require('worker_threads').workerData === 'em-pthread'
-
-// When running as a pthread, construct a new instance on startup
-isPthread && Module();
